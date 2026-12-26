@@ -66,6 +66,39 @@ def init_db() -> None:
                 decided_at TEXT,
                 FOREIGN KEY(project_id) REFERENCES projects(id)
             );
+            CREATE TABLE IF NOT EXISTS stories (
+                project_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                language TEXT NOT NULL DEFAULT 'hi',
+                full_text TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(id)
+            );
+            CREATE TABLE IF NOT EXISTS story_versions (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                language TEXT NOT NULL,
+                full_text TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(project_id, version),
+                FOREIGN KEY(project_id) REFERENCES projects(id)
+            );
+            CREATE TABLE IF NOT EXISTS scenes (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                scene_number INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                source_text TEXT NOT NULL,
+                visual_prompt TEXT NOT NULL DEFAULT '',
+                duration_seconds INTEGER NOT NULL DEFAULT 8,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(project_id, scene_number),
+                FOREIGN KEY(project_id) REFERENCES projects(id)
+            );
             """
         )
 
@@ -229,3 +262,172 @@ def decide_approval(approval_id: str, payload: ApprovalDecision) -> dict[str, An
         "decision_note": payload.note,
         "decided_at": now,
     }
+
+
+
+class StorySave(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    language: str = Field(default="hi", min_length=2, max_length=20)
+    full_text: str = Field(min_length=1, max_length=200000)
+
+
+class SceneUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    visual_prompt: str | None = Field(default=None, max_length=10000)
+    duration_seconds: int | None = Field(default=None, ge=1, le=600)
+
+
+def require_project(conn: sqlite3.Connection, project_id: str) -> None:
+    row = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+
+@app.put("/api/projects/{project_id}/story")
+def save_story(project_id: str, payload: StorySave) -> dict[str, Any]:
+    """Save a complete story and retain every prior saved version."""
+    now = utc_now()
+    with db_connection() as conn:
+        require_project(conn, project_id)
+        current = conn.execute(
+            "SELECT version FROM stories WHERE project_id = ?", (project_id,)
+        ).fetchone()
+        version = (current["version"] + 1) if current else 1
+        conn.execute(
+            """INSERT INTO stories (project_id, title, language, full_text, version, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(project_id) DO UPDATE SET
+                 title=excluded.title, language=excluded.language,
+                 full_text=excluded.full_text, version=excluded.version,
+                 updated_at=excluded.updated_at""",
+            (project_id, payload.title.strip(), payload.language, payload.full_text, version, now),
+        )
+        conn.execute(
+            """INSERT INTO story_versions
+               (id, project_id, version, title, language, full_text, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (str(uuid.uuid4()), project_id, version, payload.title.strip(),
+             payload.language, payload.full_text, now),
+        )
+    return {
+        "project_id": project_id,
+        "title": payload.title.strip(),
+        "language": payload.language,
+        "version": version,
+        "character_count": len(payload.full_text),
+        "updated_at": now,
+        "message": "Full story saved; previous versions are retained.",
+    }
+
+
+@app.get("/api/projects/{project_id}/story")
+def get_story(project_id: str) -> dict[str, Any]:
+    with db_connection() as conn:
+        require_project(conn, project_id)
+        row = conn.execute(
+            "SELECT * FROM stories WHERE project_id = ?", (project_id,)
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Story not saved yet")
+    return dict(row)
+
+
+@app.get("/api/projects/{project_id}/story/versions")
+def list_story_versions(project_id: str) -> list[dict[str, Any]]:
+    with db_connection() as conn:
+        require_project(conn, project_id)
+        rows = conn.execute(
+            """SELECT id, project_id, version, title, language,
+                      length(full_text) AS character_count, created_at
+               FROM story_versions WHERE project_id = ? ORDER BY version DESC""",
+            (project_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.post("/api/projects/{project_id}/scenes/plan", status_code=201)
+def plan_scenes(project_id: str) -> dict[str, Any]:
+    """Create one scene per non-empty story paragraph without rewriting narration."""
+    import re
+
+    with db_connection() as conn:
+        require_project(conn, project_id)
+        story = conn.execute(
+            "SELECT full_text FROM stories WHERE project_id = ?", (project_id,)
+        ).fetchone()
+        if story is None:
+            raise HTTPException(status_code=409, detail="Save the complete story before planning scenes")
+        existing = conn.execute(
+            "SELECT COUNT(*) AS total FROM scenes WHERE project_id = ?", (project_id,)
+        ).fetchone()["total"]
+        if existing:
+            raise HTTPException(
+                status_code=409,
+                detail="Scenes already exist. Existing scenes were not overwritten.",
+            )
+        paragraphs = [
+            part.strip()
+            for part in re.split(r"\\n[ \\t]*\\n", story["full_text"])
+            if part.strip()
+        ]
+        now = utc_now()
+        created = []
+        for index, paragraph in enumerate(paragraphs, start=1):
+            scene_id = str(uuid.uuid4())
+            title = f"Scene {index}"
+            conn.execute(
+                """INSERT INTO scenes
+                   (id, project_id, scene_number, title, source_text,
+                    visual_prompt, duration_seconds, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, '', 8, ?, ?)""",
+                (scene_id, project_id, index, title, paragraph, now, now),
+            )
+            created.append({
+                "id": scene_id,
+                "scene_number": index,
+                "title": title,
+                "source_text": paragraph,
+                "visual_prompt": "",
+                "duration_seconds": 8,
+            })
+    return {
+        "project_id": project_id,
+        "scene_count": len(created),
+        "method": "paragraph_based",
+        "source_text_preserved": True,
+        "scenes": created,
+        "message": "Scenes created from story paragraphs. Add visual prompts and adjust durations before generation.",
+    }
+
+
+@app.get("/api/projects/{project_id}/scenes")
+def list_scenes(project_id: str) -> list[dict[str, Any]]:
+    with db_connection() as conn:
+        require_project(conn, project_id)
+        rows = conn.execute(
+            "SELECT * FROM scenes WHERE project_id = ? ORDER BY scene_number",
+            (project_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.patch("/api/scenes/{scene_id}")
+def update_scene(scene_id: str, payload: SceneUpdate) -> dict[str, Any]:
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(status_code=400, detail="Provide at least one scene field to update")
+    allowed = {"title", "visual_prompt", "duration_seconds"}
+    if not set(changes).issubset(allowed):
+        raise HTTPException(status_code=400, detail="Unsupported scene field")
+    changes["updated_at"] = utc_now()
+    assignments = ", ".join(f"{key} = ?" for key in changes)
+    with db_connection() as conn:
+        row = conn.execute("SELECT id FROM scenes WHERE id = ?", (scene_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Scene not found")
+        conn.execute(
+            f"UPDATE scenes SET {assignments} WHERE id = ?",
+            (*changes.values(), scene_id),
+        )
+        updated = conn.execute("SELECT * FROM scenes WHERE id = ?", (scene_id,)).fetchone()
+    return dict(updated)
