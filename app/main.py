@@ -367,7 +367,7 @@ def plan_scenes(project_id: str) -> dict[str, Any]:
             )
         paragraphs = [
             part.strip()
-            for part in re.split(r"\\n[ \\t]*\\n", story["full_text"])
+            for part in re.split(r"\n[ \t]*\n", story["full_text"])
             if part.strip()
         ]
         now = utc_now()
